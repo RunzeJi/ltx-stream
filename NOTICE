@@ -1,0 +1,11 @@
+This project uses Lightricks/LTX-2 at revision
+a95ab856bf29407b6b066ede0abe1846050db56c:
+https://github.com/Lightricks/LTX-2
+
+The patch files modify upstream block streaming and pipeline code. Preserve
+upstream copyright and license notices when applying or redistributing them.
+See the upstream repository for the applicable code license.
+
+Model weights, tokenizers, generated media and local environments are not
+distributed in this repository. Obtain models separately from their authors;
+their licenses and access conditions apply independently of this source tree.

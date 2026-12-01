@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "device": "mps",
+  "model": {
+    "version": "auto",
+    "variant": "distilled",
+    "checkpoint_paths": [],
+    "text_encoder_path": null,
+    "video_vae_path": null,
+    "audio_vae_path": null,
+    "spatial_upsampler_path": null,
+    "loras": [],
+    "dtype_policy": "checkpoint",
+    "quantization": null,
+    "target_dtype": "BF16"
+  },
+  "streaming": {
+    "source": "disk",
+    "unit": "transformer_block",
+    "group_blocks": 1,
+    "cpu_slots": 1,
+    "mps_slots": 1,
+    "prefetch_depth": 0,
+    "sync_policy": "conservative",
+    "cache_full_weights": false
+  },
+  "memory": {
+    "working_set_target_gib": 16.0,
+    "mps_allocator_limit_gib": 12.0,
+    "strict_no_swap": true,
+    "abort_on_swapout_delta": true,
+    "watchdog_enabled": true,
+    "watchdog_available_floor_gib": 5.0,
+    "watchdog_poll_interval_s": 1.0,
+    "watchdog_grace_period_s": 10.0
+  },
+  "generation": {
+    "batch_size": 1,
+    "seed": 42,
+    "prompt": "A small red toy car moves slowly across a wooden table.",
+    "height": null,
+    "width": null,
+    "num_frames": null,
+    "frame_rate": null,
+    "enhance_prompt": false,
+    "generated_keyframes": 0
+  },
+  "runtime": {
+    "compile": false,
+    "allow_cpu_fallback": false,
+    "allow_activation_spill": false,
+    "max_concurrent_jobs": 1
+  },
+  "monitoring": {
+    "sample_interval_s": 1.0,
+    "events": "block_and_stage",
+    "save_raw_vm_stat": true
+  }
+}

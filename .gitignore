@@ -1,0 +1,45 @@
+# Recreated dependencies and local models.
+/upstream/
+/models/
+/.venv/
+/venv/
+/.venv-python
+# Machine records and generated artifacts.
+/runs/
+/reports/
+/outputs/
+/artifacts/
+/docs/*.png
+/docs/*.jpg
+*.log
+*.mp4
+*.wav
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
+*.onnx
+# Secrets and local configuration.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*secrets*.json
+*.local.json
+.aws/
+.ssh/
+.codex/
+.agents/
+# Caches and packaging.
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.cache/
+*.egg-info/
+/build/
+/dist/

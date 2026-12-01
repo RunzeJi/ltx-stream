@@ -1,0 +1,227 @@
+diff --git a/a/packages/ltx-core/src/ltx_core/block_streaming/policy.py b/packages/ltx-core/src/ltx_core/block_streaming/policy.py
+new file mode 100644
+index 0000000..be1735c
+--- /dev/null
++++ b/a/packages/ltx-core/src/ltx_core/block_streaming/policy.py
+@@ -0,0 +1,55 @@
++"""Streaming resource policy: how many buffers the disk path may hold.
++
++Exists so a caller can commit to a strictly bounded working set without every
++downstream construction site having to re-derive it.  The defaults reproduce
++upstream behaviour, so nothing changes for callers that do not pass a policy.
++
++The numbers matter more than they look.  The disk source's CPU pool is sized
++``cpu_slots + prefetch_depth``, so the read-ahead term is memory, not just
++scheduling: a depth-2 read-ahead on a 0.42 GiB block is 1.25 GiB of pinned host
++memory that never appears in a configuration file.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++
++@dataclass(frozen=True)
++class StreamingPolicy:
++    """Buffer counts for one streamed model.
++
++    Args:
++        cpu_slots: Pinned host buffers held for the weight source.
++        gpu_slots: Device buffers held by the weights provider.
++        prefetch_depth: Blocks the disk source may read ahead of the one being
++            consumed.  Adds directly to the CPU pool's capacity.
++    """
++
++    cpu_slots: int
++    gpu_slots: int
++    prefetch_depth: int
++
++    def __post_init__(self) -> None:
++        if self.cpu_slots < 1:
++            raise ValueError(f"cpu_slots must be >= 1, got {self.cpu_slots}")
++        if self.gpu_slots < 1:
++            raise ValueError(f"gpu_slots must be >= 1, got {self.gpu_slots}")
++        if self.prefetch_depth < 0:
++            raise ValueError(f"prefetch_depth must be >= 0, got {self.prefetch_depth}")
++
++    @property
++    def cpu_pool_capacity(self) -> int:
++        """What upstream actually allocates for the CPU side."""
++        return self.cpu_slots + self.prefetch_depth
++
++    @property
++    def is_minimal(self) -> bool:
++        """One block in flight, nothing read ahead."""
++        return self.cpu_slots == 1 and self.gpu_slots == 1 and self.prefetch_depth == 0
++
++    def describe(self) -> str:
++        return (
++            f"cpu_slots={self.cpu_slots} (pool={self.cpu_pool_capacity}) "
++            f"gpu_slots={self.gpu_slots} prefetch={self.prefetch_depth}"
++        )
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/__init__.py b/packages/ltx-core/src/ltx_core/block_streaming/__init__.py
+index ee2d5c5..8ef8f26 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/__init__.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/__init__.py
+@@ -11,10 +11,12 @@ source strategies are available:
+ """
+ 
+ from ltx_core.block_streaming.builder import DISK_CPU_SLOTS, StreamingModelBuilder
++from ltx_core.block_streaming.policy import StreamingPolicy
+ from ltx_core.block_streaming.wrapper import BlockStreamingWrapper
+ 
+ __all__ = [
+     "DISK_CPU_SLOTS",
+     "BlockStreamingWrapper",
+     "StreamingModelBuilder",
++    "StreamingPolicy",
+ ]
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/pool.py b/packages/ltx-core/src/ltx_core/block_streaming/pool.py
+index 4a56b2d..53669af 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/pool.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/pool.py
+@@ -60,6 +60,22 @@ class BufferPool:
+             self._reuse_barrier(event)
+         return buffer
+ 
++    def free(self) -> None:
++        """Drop the backing allocation.
++
++        The slots are views into one contiguous buffer, so the storage lives
++        exactly as long as the views do.  Clearing the free list therefore
++        releases the whole allocation -- but only if nothing is still checked
++        out, which is why this belongs at teardown and not before: a slot held
++        by an in-flight read or a queued compute would keep the buffer alive and
++        silently defeat the release.
++
++        The pool is unusable afterwards; ``acquire`` will report exhaustion
++        rather than handing out storage that no longer exists.
++        """
++        self._free.clear()
++        self._events.clear()
++
+     def release(self, buffer: torch.Tensor, event: StreamEvent | None = None) -> None:
+         """Return a raw slot to the free list.
+         The *buffer* must be the exact tensor object returned by :meth:`acquire`
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/provider.py b/packages/ltx-core/src/ltx_core/block_streaming/provider.py
+index b4c3d93..43563e8 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/provider.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/provider.py
+@@ -129,6 +129,12 @@ class WeightsProvider:
+         self._sync.synchronize()
+         self._cache.clear()
+         self._events.clear()
++        # Drop the device buffers too.  Returning slots to the free list is not
++        # enough: the list itself holds the views that keep the allocation
++        # alive, so without this the pool outlives teardown() and the memory is
++        # only recovered on a later GC -- which is too late to help a caller
++        # measuring its footprint immediately afterwards.
++        self._pool.free()
+         self._source.cleanup()
+         for lora in self._lora_sources:
+             lora.cleanup()
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/source.py b/packages/ltx-core/src/ltx_core/block_streaming/source.py
+index f69c91c..c408023 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/source.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/source.py
+@@ -122,6 +122,9 @@ class DiskWeightSource(WeightSource):
+             _, scheduled = self._scheduled.popitem()
+             scheduled.status.wait()
+             self._pool.release(scheduled.raw)
++        # Every slot is back, so the pool's backing allocation can go now rather
++        # than whenever the wrapper is collected.  See BufferPool.free.
++        self._pool.free()
+ 
+     def _ensure_scheduled(self, idx: int) -> None:
+         """Schedule a read for *idx* if one is not already pending."""
+diff --git a/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py b/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py
+index 03d41de..2abf746 100644
+--- a/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py
++++ b/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py
+@@ -17,7 +17,7 @@ import torch
+ 
+ from ltx_core.allocator_trim_strategy import AllocatorTrimStrategy
+ from ltx_core.batch_split import BatchSplitAdapter
+-from ltx_core.block_streaming import DISK_CPU_SLOTS, StreamingModelBuilder
++from ltx_core.block_streaming import DISK_CPU_SLOTS, StreamingModelBuilder, StreamingPolicy
+ from ltx_core.components.diffusion_steps import EulerDiffusionStep
+ from ltx_core.components.noisers import Noiser
+ from ltx_core.components.patchifiers import AudioPatchifier, VideoLatentPatchifier
+@@ -197,15 +197,28 @@ def _streaming_model(
+     target_device: torch.device,
+     dtype: torch.dtype,
+     alloc_trim_strategy: AllocatorTrimStrategy = AllocatorTrimStrategy.TRIM,
++    policy: StreamingPolicy | None = None,
+ ) -> Iterator:
+     """Build a streaming wrapper, yield it, then tear down and free memory.
+-    The builder's own ``cpu_slots_count`` selects RAM vs disk streaming.
++    The builder's own ``cpu_slots_count`` selects RAM vs streaming; *policy*, when
++    given, overrides the per-build buffer counts so a caller can hold a strictly
++    bounded working set.  ``None`` keeps the builder's own numbers.
+     ``teardown()`` always runs -- it releases non-memory resources (forward
+     hooks, the disk I/O worker thread, open file handles) that GC would not
+     reclaim promptly. ``dispose`` always metas parameter storage; ``TRIM``
+-    also runs ``cleanup_memory()``, while ``DEFER`` leaves the CUDA cache warm.
++    also runs ``cleanup_memory()``, while ``DEFER`` leaves the cache warm.
++
++    ``gc.collect()`` before ``cleanup_memory()`` is load-bearing, not tidiness.
++    ``teardown()`` returns buffers to their pools but the pools -- and therefore
++    the allocations themselves -- are only freed when the wrapper's reference
++    chain is collected.  Asking the allocator to return memory that is still
++    referenced returns nothing, and measured on the Gemma text encoder that left
++    ~0.85 GiB of device memory allocated after the model was supposedly gone.
+     """
+-    wrapped = builder.build(device=target_device, dtype=dtype)
++    build_kwargs: dict[str, int] = {}
++    if policy is not None:
++        build_kwargs = {"cpu_slots_count": policy.cpu_slots, "gpu_slots_count": policy.gpu_slots}
++    wrapped = builder.build(device=target_device, dtype=dtype, **build_kwargs)
+     try:
+         yield wrapped
+     finally:
+@@ -675,6 +688,7 @@ class PromptEncoder:
+         alloc_trim_strategy: AllocatorTrimStrategy = AllocatorTrimStrategy.TRIM,
+         prompt_enhancer_gemma_root: str | None = None,
+         enhancer_text_encoder_builder: BuilderProtocol | None = None,
++        streaming_policy: StreamingPolicy | None = None,
+     ) -> None:
+         text_encoder_path = model_paths.text_encoder()
+         embeddings_paths = model_paths.embeddings_weight_paths
+@@ -683,6 +697,10 @@ class PromptEncoder:
+                 "PromptEncoder requires ModelPaths.embeddings_weight_paths "
+                 "(transformer checkpoint and, in split mode, the text-encoder file)."
+             )
++        # A caller-supplied bounded working set for the streamed text encoder.
++        # ``None`` reproduces the previous behaviour exactly (DISK_CPU_SLOTS plus
++        # the module-default read-ahead), so other callers are unaffected.
++        self._streaming_policy = streaming_policy
+         self._text_encoder_path = text_encoder_path
+         self._embeddings_paths = embeddings_paths
+         self._dtype = dtype
+@@ -731,7 +749,12 @@ class PromptEncoder:
+                 registry=registry,
+                 blocks_attr="model.model.language_model.layers",
+                 blocks_prefix="model.model.language_model.layers",
+-                cpu_slots_count=DISK_CPU_SLOTS if offload_mode == OffloadMode.DISK else None,
++                cpu_slots_count=(
++                    streaming_policy.cpu_slots
++                    if streaming_policy is not None
++                    else (DISK_CPU_SLOTS if offload_mode == OffloadMode.DISK else None)
++                ),
++                prefetch_depth=(streaming_policy.prefetch_depth if streaming_policy is not None else None),
+             )
+ 
+         # Always set: shared enhance aliases the encode builder (same object / residency).
+@@ -771,7 +794,11 @@ class PromptEncoder:
+     def _text_encoder_ctx(self) -> AbstractContextManager:
+         if self._offload_mode != OffloadMode.NONE:
+             return _streaming_model(
+-                self._streaming_text_encoder_builder, self._device, self._dtype, self._alloc_trim_strategy
++                self._streaming_text_encoder_builder,
++                self._device,
++                self._dtype,
++                self._alloc_trim_strategy,
++                policy=self._streaming_policy,
+             )
+         return gpu_model(self._build_text_encoder(), alloc_trim_strategy=self._alloc_trim_strategy)
+ 

@@ -1,0 +1,698 @@
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/__init__.py b/packages/ltx-core/src/ltx_core/block_streaming/__init__.py
+index ee2d5c5..8ef8f26 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/__init__.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/__init__.py
+@@ -11,10 +11,12 @@ source strategies are available:
+ """
+ 
+ from ltx_core.block_streaming.builder import DISK_CPU_SLOTS, StreamingModelBuilder
++from ltx_core.block_streaming.policy import StreamingPolicy
+ from ltx_core.block_streaming.wrapper import BlockStreamingWrapper
+ 
+ __all__ = [
+     "DISK_CPU_SLOTS",
+     "BlockStreamingWrapper",
+     "StreamingModelBuilder",
++    "StreamingPolicy",
+ ]
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/builder.py b/packages/ltx-core/src/ltx_core/block_streaming/builder.py
+index cb74a27..995dfe3 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/builder.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/builder.py
+@@ -19,11 +19,13 @@ from ltx_core.block_streaming.provider import WeightsProvider
+ from ltx_core.block_streaming.source import DiskWeightSource, PinnedBlock, PinnedWeightSource, WeightSource
+ from ltx_core.block_streaming.stream_sync import create_stream_sync
+ from ltx_core.block_streaming.utils import (
++    BlockGroup,
+     carve_buffer,
+     derive_layout,
+     layout_nbytes,
+     make_block_key,
+     resolve_attr,
++    resolve_groups,
+ )
+ from ltx_core.block_streaming.wrapper import BlockStreamingWrapper
+ from ltx_core.devices import synchronize_device
+@@ -79,6 +81,15 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+             ``None`` = RAM streaming (all blocks pinned); a small value (e.g.
+             ``DISK_CPU_SLOTS``) selects disk streaming. Lets a builder fully
+             encode its offload behaviour so callers need not re-specify it.
++        prefetch_depth: How many blocks the disk source may read ahead of the
++            one being consumed. ``None`` keeps the module default
++            (``_PREFETCH_DEPTH``), so existing callers are unaffected. The disk
++            source's CPU pool is sized ``cpu_slots_count + prefetch_depth``, so
++            this term directly adds pinned memory: depth 0 keeps the pool at
++            exactly the configured slot count, which is what a strictly bounded
++            working set requires. Read-ahead is a throughput optimisation and is
++            therefore opt-in rather than a default a memory-constrained caller
++            has to discover.
+     """
+ 
+     def __init__(  # noqa: PLR0913
+@@ -94,6 +105,8 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         blocks_attr: str = "",
+         blocks_prefix: str = "",
+         cpu_slots_count: int | None = None,
++        prefetch_depth: int | None = None,
++        block_groups: tuple[BlockGroup, ...] | None = None,
+     ) -> None:
+         # Read-only: typed with the covariant ModelType, so it must not be a mutable attribute.
+         self._model_class_configurator: Final = model_class_configurator
+@@ -107,6 +120,8 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         self._blocks_attr = blocks_attr
+         self._blocks_prefix = blocks_prefix
+         self._cpu_slots_count = cpu_slots_count
++        self._prefetch_depth = prefetch_depth
++        self._block_groups = block_groups
+ 
+     @property
+     def model_class_configurator(self) -> type[ModelConfigurator[ModelType]]:
+@@ -156,6 +171,14 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+     def cpu_slots_count(self) -> int | None:
+         return self._cpu_slots_count
+ 
++    @property
++    def prefetch_depth(self) -> int | None:
++        return self._prefetch_depth
++
++    @property
++    def block_groups(self) -> tuple[BlockGroup, ...] | None:
++        return self._block_groups
++
+     @property
+     def keeps_gpu_resident_weights(self) -> bool:
+         # Block weights live in fixed GPU/CPU slots that are reused across builds.
+@@ -221,7 +244,10 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+             gpu_slots_count: Number of GPU buffer slots.
+                 ``None`` = ``_DEFAULT_GPU_SLOTS`` (2).
+         """
+-        if not self.blocks_prefix:
++        if self._block_groups is not None:
++            if not self._block_groups:
++                raise ValueError("block_groups, when given, must not be empty")
++        elif not self.blocks_prefix:
+             raise ValueError("blocks_prefix must be non-empty for streaming")
+         if dtype is None:
+             raise ValueError("StreamingModelBuilder.build requires an explicit dtype")
+@@ -231,16 +257,31 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         meta_model: nn.Module = create_meta_model(self.model_class_configurator, metadata, self.module_ops)
+         meta_model.eval()
+ 
+-        blocks = resolve_attr(meta_model, self.blocks_attr)
++        if self._block_groups is not None:
++            blocks, block_owner = resolve_groups(meta_model, self._block_groups)
++        else:
++            blocks = resolve_attr(meta_model, self.blocks_attr)
++            block_owner = None
+ 
+         checkpoint_paths = list(self.model_path) if isinstance(self.model_path, tuple) else [self.model_path]
+-        block_key_map, non_block_keys = _scan_checkpoint_keys(checkpoint_paths, self.model_sd_ops, self.blocks_prefix)
++        block_key_map, non_block_keys, block_keys = _scan_checkpoint_keys(
++            checkpoint_paths,
++            self.model_sd_ops,
++            self.blocks_prefix,
++            groups=self._block_groups,
++            owner=block_owner,
++        )
+         expected_indices = set(range(len(blocks)))
+         if set(block_key_map) != expected_indices:
+             missing = sorted(expected_indices - set(block_key_map))
+             extra = sorted(set(block_key_map) - expected_indices)
++            prefixes = (
++                ", ".join(g.prefix for g in self._block_groups)
++                if self._block_groups is not None
++                else self.blocks_prefix
++            )
+             raise ValueError(
+-                f"Block weights under prefix '{self.blocks_prefix}.' do not match the {len(blocks)} model blocks: "
++                f"Block weights under {prefixes!r} do not match the {len(blocks)} model blocks: "
+                 f"missing indices {missing}, unexpected indices {extra}"
+             )
+ 
+@@ -251,13 +292,15 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         if cpu_slots_count >= len(blocks):
+             lora_sd_and_strengths = self._load_lora_sds()
+             source, lora_sources = self._build_pinned_source(
+-                blocks, dtype, cpu_slots_count, block_key_map, lora_sd_and_strengths
++                blocks, dtype, cpu_slots_count, block_key_map, lora_sd_and_strengths, block_keys
+             )
+             non_block_loras = lora_sd_and_strengths
+         else:
+             reader = DiskTensorReader(checkpoint_paths)
++            prefetch_depth = self._prefetch_depth if self._prefetch_depth is not None else _PREFETCH_DEPTH
+             source, lora_sources = self._build_disk_source(
+-                blocks, dtype, cpu_slots_count, reader, block_key_map, prefetch_depth=_PREFETCH_DEPTH
++                blocks, dtype, cpu_slots_count, reader, block_key_map, prefetch_depth=prefetch_depth,
++                block_keys=block_keys,
+             )
+             non_block_loras = [src.as_state_dict_with_strength() for src in lora_sources]
+ 
+@@ -308,6 +351,7 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         cpu_slots_count: int,
+         block_key_map: dict[int, list[tuple[str, str]]],
+         lora_sd_and_strengths: list[LoraStateDictWithStrength],
++        block_keys: dict[int, tuple[str, int]] | None = None,
+     ) -> tuple[WeightSource, list[LoraSource]]:
+         """Pre-load each block into its own contiguous pinned CPU buffer with LoRA fusion."""
+         for block_idx in block_key_map:
+@@ -330,8 +374,12 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+             views = carve_buffer(buffer, layout)
+             pinned_buffers[block_idx] = buffer
+             block_layouts[block_idx] = layout
++            # The pinned path keys its fill views on the post-rename key the
++            # checkpoint uses for this block, which for a grouped model is the
++            # group's prefix and the block's local index.
++            key_prefix, key_idx = block_keys[block_idx] if block_keys else (self.blocks_prefix, block_idx)
+             for param_name, view in views.items():
+-                fill_views[make_block_key(self.blocks_prefix, block_idx, param_name)] = view
++                fill_views[make_block_key(key_prefix, key_idx, param_name)] = view
+ 
+         block_sd = load_state_dict(
+             self.model_path,
+@@ -371,6 +419,7 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         reader: DiskTensorReader,
+         block_key_map: dict[int, list[tuple[str, str]]],
+         prefetch_depth: int,
++        block_keys: dict[int, tuple[str, int]] | None = None,
+     ) -> tuple[WeightSource, list[LoraSource]]:
+         """Create a DiskWeightSource backed by a DiskBlockReader.
+         Pool slots are sized to the largest block and carved per block on read, so
+@@ -395,6 +444,7 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+             block_key_map=block_key_map,
+             sd_ops=self.model_sd_ops,
+             blocks_prefix=self.blocks_prefix,
++            block_keys=block_keys,
+         )
+         fetcher = BlockFetcher(block_reader)
+         source = DiskWeightSource(
+@@ -472,29 +522,64 @@ def _scan_checkpoint_keys(
+     checkpoint_paths: list[str],
+     sd_ops: SDOps | None,
+     blocks_prefix: str,
+-) -> tuple[dict[int, list[tuple[str, str]]], list[tuple[str, str]]]:
++    groups: tuple[BlockGroup, ...] | None = None,
++    owner: dict[int, tuple[BlockGroup, int]] | None = None,
++) -> tuple[dict[int, list[tuple[str, str]]], list[tuple[str, str]], dict[int, tuple[str, int]]]:
+     """Partition checkpoint keys into per-block and non-block lists.
++
+     Opens the safetensors files for header-only key enumeration; no tensor data
+     is read.
++
++    With several ``groups``, a key is matched against every group's prefix and
++    numbered into one global index space.  The third return value maps a global
++    index back to the prefix and *local* index the checkpoint actually uses --
++    without it every block after the first group would be read from the wrong
++    offset in the key space, which silently returns another block's weights
++    rather than raising.
+     """
+     block_key_map: dict[int, list[tuple[str, str]]] = {}
+     non_block_keys: list[tuple[str, str]] = []
+-    prefix_dot = blocks_prefix + "."
++    block_keys: dict[int, tuple[str, int]] = {}
++
++    # prefix -> {local index -> global index}
++    local_to_global: dict[str, dict[int, int]] = {}
++    if groups is not None and owner is not None:
++        for global_idx, (group, local_idx) in owner.items():
++            local_to_global.setdefault(group.prefix, {})[local_idx] = global_idx
++        prefixes = [(g.prefix, g.prefix + ".") for g in groups]
++    else:
++        prefixes = [(blocks_prefix, blocks_prefix + ".")]
++
+     for path in checkpoint_paths:
+         with safetensors.safe_open(path, framework="pt", device="cpu") as handle:
+             for sft_key in handle.keys():  # noqa: SIM118
+                 model_key = sd_ops.apply_to_key(sft_key) if sd_ops else sft_key
+                 if model_key is None:
+                     continue
+-                if model_key.startswith(prefix_dot):
++                matched = False
++                for prefix, prefix_dot in prefixes:
++                    if not model_key.startswith(prefix_dot):
++                        continue
++                    matched = True
+                     rest = model_key[len(prefix_dot) :]
+                     idx_str, _, param_name = rest.partition(".")
+-                    try:
+-                        block_idx = int(idx_str)
+-                    except ValueError:
++                    if not idx_str.isdigit():
+                         non_block_keys.append((sft_key, model_key))
+-                        continue
++                        break
++                    local_idx = int(idx_str)
++                    if groups is None:
++                        block_idx = local_idx
++                    else:
++                        block_idx = local_to_global.get(prefix, {}).get(local_idx)
++                        if block_idx is None:
++                            # A block in the checkpoint that the model does not
++                            # have.  Collected as non-block so the existing
++                            # index-mismatch check reports it with the others.
++                            non_block_keys.append((sft_key, model_key))
++                            break
+                     block_key_map.setdefault(block_idx, []).append((sft_key, param_name))
+-                else:
++                    block_keys[block_idx] = (prefix, local_idx)
++                    break
++                if not matched:
+                     non_block_keys.append((sft_key, model_key))
+-    return block_key_map, non_block_keys
++    return block_key_map, non_block_keys, block_keys
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/disk.py b/packages/ltx-core/src/ltx_core/block_streaming/disk.py
+index d9069ee..cfaf931 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/disk.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/disk.py
+@@ -56,20 +56,32 @@ class DiskBlockReader:
+         block_key_map: dict[int, list[tuple[str, str]]],
+         sd_ops: SDOps | None = None,
+         blocks_prefix: str = "",
++        block_keys: dict[int, tuple[str, int]] | None = None,
+     ) -> None:
+         self._reader = reader
+         self._block_key_map = block_key_map
+         self._sd_ops = sd_ops
+         self._blocks_prefix = blocks_prefix
++        # With several block groups the prefix and the index the checkpoint uses
++        # differ per block, so one flat prefix is no longer enough.  ``None``
++        # keeps the single-group behaviour, where every block shares the prefix
++        # and the global index *is* the local index.
++        self._block_keys = block_keys
++
++    def _key_parts(self, block_idx: int) -> tuple[str, int]:
++        if self._block_keys is None:
++            return self._blocks_prefix, block_idx
++        return self._block_keys[block_idx]
+ 
+     def read_into(self, target: dict[str, torch.Tensor], block_idx: int) -> None:
+-        block_prefix = make_block_key(self._blocks_prefix, block_idx, "")
++        prefix, local_idx = self._key_parts(block_idx)
++        block_prefix = make_block_key(prefix, local_idx, "")
+         for sft_key, param_name in self._block_key_map[block_idx]:
+             tensor = self._reader.get_tensor(sft_key)
+             if self._sd_ops is None:
+                 target[param_name].copy_(tensor)
+                 continue
+-            full_key = make_block_key(self._blocks_prefix, block_idx, param_name)
++            full_key = make_block_key(prefix, local_idx, param_name)
+             for result in self._sd_ops.apply_to_key_value(full_key, tensor):
+                 if not result.new_key.startswith(block_prefix):
+                     raise ValueError(
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/pool.py b/packages/ltx-core/src/ltx_core/block_streaming/pool.py
+index 4a56b2d..53669af 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/pool.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/pool.py
+@@ -60,6 +60,22 @@ class BufferPool:
+             self._reuse_barrier(event)
+         return buffer
+ 
++    def free(self) -> None:
++        """Drop the backing allocation.
++
++        The slots are views into one contiguous buffer, so the storage lives
++        exactly as long as the views do.  Clearing the free list therefore
++        releases the whole allocation -- but only if nothing is still checked
++        out, which is why this belongs at teardown and not before: a slot held
++        by an in-flight read or a queued compute would keep the buffer alive and
++        silently defeat the release.
++
++        The pool is unusable afterwards; ``acquire`` will report exhaustion
++        rather than handing out storage that no longer exists.
++        """
++        self._free.clear()
++        self._events.clear()
++
+     def release(self, buffer: torch.Tensor, event: StreamEvent | None = None) -> None:
+         """Return a raw slot to the free list.
+         The *buffer* must be the exact tensor object returned by :meth:`acquire`
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/provider.py b/packages/ltx-core/src/ltx_core/block_streaming/provider.py
+index b4c3d93..43563e8 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/provider.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/provider.py
+@@ -129,6 +129,12 @@ class WeightsProvider:
+         self._sync.synchronize()
+         self._cache.clear()
+         self._events.clear()
++        # Drop the device buffers too.  Returning slots to the free list is not
++        # enough: the list itself holds the views that keep the allocation
++        # alive, so without this the pool outlives teardown() and the memory is
++        # only recovered on a later GC -- which is too late to help a caller
++        # measuring its footprint immediately afterwards.
++        self._pool.free()
+         self._source.cleanup()
+         for lora in self._lora_sources:
+             lora.cleanup()
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/source.py b/packages/ltx-core/src/ltx_core/block_streaming/source.py
+index f69c91c..c408023 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/source.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/source.py
+@@ -122,6 +122,9 @@ class DiskWeightSource(WeightSource):
+             _, scheduled = self._scheduled.popitem()
+             scheduled.status.wait()
+             self._pool.release(scheduled.raw)
++        # Every slot is back, so the pool's backing allocation can go now rather
++        # than whenever the wrapper is collected.  See BufferPool.free.
++        self._pool.free()
+ 
+     def _ensure_scheduled(self, idx: int) -> None:
+         """Schedule a read for *idx* if one is not already pending."""
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/utils.py b/packages/ltx-core/src/ltx_core/block_streaming/utils.py
+index 5f1d23d..deef05f 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/utils.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/utils.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import math
+ import weakref
+ from dataclasses import dataclass
++from collections.abc import Sequence
+ from typing import Any, NamedTuple
+ 
+ import torch
+@@ -22,6 +23,56 @@ def make_block_key(blocks_prefix: str, block_idx: int, param_name: str) -> str:
+     return f"{blocks_prefix}.{block_idx}.{param_name}"
+ 
+ 
++@dataclass(frozen=True)
++class BlockGroup:
++    """One sequential run of blocks inside a model.
++
++    A model can hold several independent ``nn.ModuleList``s that must be streamed
++    as a single continuous sequence.  The EmbeddingsProcessor is the motivating
++    case: its video and audio connectors are separate module lists, but they are
++    used together and each is far too large to hold resident.  Streaming only one
++    of them saves a fraction of the memory and leaves the rest unbounded.
++
++    Grouping them lets one pool, one layout map and one index space serve both,
++    which is what every downstream component (pool sizing, the reader, the
++    wrapper's hooks) already assumes.
++    """
++
++    attr: str
++    prefix: str
++
++    def __post_init__(self) -> None:
++        if not self.attr or not self.prefix:
++            raise ValueError(f"BlockGroup needs a non-empty attr and prefix, got {self.attr!r}/{self.prefix!r}")
++
++    @property
++    def prefix_dot(self) -> str:
++        return self.prefix + "."
++
++
++def resolve_groups(
++    module: nn.Module, groups: Sequence[BlockGroup]
++) -> tuple[nn.ModuleList, dict[int, tuple[BlockGroup, int]]]:
++    """Resolve every group's module list and number the blocks continuously.
++
++    Global index order follows the group order, so group 0's blocks occupy
++    ``0..n0-1`` and group 1 continues from ``n0``.  The returned mapping recovers
++    the owning group and the *local* index for any global index -- the local one
++    is what the checkpoint's key layout uses, and getting that wrong reads a
++    different block's weights rather than failing.
++    """
++    if not groups:
++        raise ValueError("resolve_groups requires at least one group")
++    blocks = nn.ModuleList()
++    owner: dict[int, tuple[BlockGroup, int]] = {}
++    for group in groups:
++        resolved = resolve_attr(module, group.attr)
++        for local_idx, block in enumerate(resolved):
++            owner[len(blocks)] = (group, local_idx)
++            blocks.append(block)
++    return blocks, owner
++
++
+ def resolve_attr(module: nn.Module, dotted_path: str) -> nn.ModuleList:
+     """Resolve a dotted attribute path like ``'model.language_model.layers'``."""
+     obj: Any = module
+diff --git a/packages/ltx-pipelines/src/ltx_pipelines/distilled.py b/packages/ltx-pipelines/src/ltx_pipelines/distilled.py
+index 58e3c12..8995a24 100644
+--- a/packages/ltx-pipelines/src/ltx_pipelines/distilled.py
++++ b/packages/ltx-pipelines/src/ltx_pipelines/distilled.py
+@@ -6,6 +6,7 @@ from typing import Any
+ import torch
+ 
+ from ltx_core.allocator_trim_strategy import AllocatorTrimStrategy
++from ltx_core.block_streaming import StreamingPolicy
+ from ltx_core.components.diffusion_steps import EulerAncestralDiffusionStep
+ from ltx_core.components.noisers import GaussianNoiser
+ from ltx_core.loader import LoraPathStrengthAndSDOps
+@@ -102,6 +103,7 @@ class DistilledPipeline:
+         compilation_config: CompilationConfig | None = None,
+         offload_mode: OffloadMode = OffloadMode.NONE,
+         alloc_trim_strategy: AllocatorTrimStrategy = AllocatorTrimStrategy.TRIM,
++        streaming_policy: StreamingPolicy | None = None,
+         prompt_enhancer_gemma_root: str | None = None,
+         diffvae_optimization: DiffVAEMode = DiffVAEMode.CHUNKED_EAGER,
+     ):
+@@ -115,6 +117,7 @@ class DistilledPipeline:
+             registry=registry,
+             offload_mode=offload_mode,
+             alloc_trim_strategy=alloc_trim_strategy,
++            streaming_policy=streaming_policy,
+             prompt_enhancer_gemma_root=prompt_enhancer_gemma_root,
+         )
+         self.image_conditioner = ImageConditioner(
+@@ -134,6 +137,7 @@ class DistilledPipeline:
+             compilation_config=compilation_config,
+             offload_mode=offload_mode,
+             alloc_trim_strategy=alloc_trim_strategy,
++            streaming_policy=streaming_policy,
+         )
+         self.upsampler = VideoUpsampler(
+             model_paths.video_vae(),
+diff --git a/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py b/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py
+index 03d41de..008def0 100644
+--- a/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py
++++ b/packages/ltx-pipelines/src/ltx_pipelines/utils/blocks.py
+@@ -17,7 +17,8 @@ import torch
+ 
+ from ltx_core.allocator_trim_strategy import AllocatorTrimStrategy
+ from ltx_core.batch_split import BatchSplitAdapter
+-from ltx_core.block_streaming import DISK_CPU_SLOTS, StreamingModelBuilder
++from ltx_core.block_streaming import DISK_CPU_SLOTS, StreamingModelBuilder, StreamingPolicy
++from ltx_core.block_streaming.utils import BlockGroup
+ from ltx_core.components.diffusion_steps import EulerDiffusionStep
+ from ltx_core.components.noisers import Noiser
+ from ltx_core.components.patchifiers import AudioPatchifier, VideoLatentPatchifier
+@@ -116,6 +117,15 @@ from ltx_pipelines.utils.types import AutoDuration, Denoiser, ModalitySpec, Offl
+ 
+ _ENCODE_MODEL_TYPES = frozenset({"gemma3", "gemma4", "gemma4_unified"})
+ 
++# The EmbeddingsProcessor keeps its video and audio connectors in two separate
++# module lists.  They are streamed as one continuous sequence: the pool, the
++# layout map and the reader all key off a single index space, and the group's
++# own prefix and local index are what the checkpoint's keys are built from.
++EMBEDDINGS_PROCESSOR_BLOCK_GROUPS: tuple[BlockGroup, ...] = (
++    BlockGroup("video_connector.transformer_1d_blocks", "video_connector.transformer_1d_blocks"),
++    BlockGroup("audio_connector.transformer_1d_blocks", "audio_connector.transformer_1d_blocks"),
++)
++
+ logger = logging.getLogger(__name__)
+ 
+ ModelWrapper = Callable[[torch.nn.Module, "LatentTools | None"], torch.nn.Module]
+@@ -197,15 +207,28 @@ def _streaming_model(
+     target_device: torch.device,
+     dtype: torch.dtype,
+     alloc_trim_strategy: AllocatorTrimStrategy = AllocatorTrimStrategy.TRIM,
++    policy: StreamingPolicy | None = None,
+ ) -> Iterator:
+     """Build a streaming wrapper, yield it, then tear down and free memory.
+-    The builder's own ``cpu_slots_count`` selects RAM vs disk streaming.
++    The builder's own ``cpu_slots_count`` selects RAM vs streaming; *policy*, when
++    given, overrides the per-build buffer counts so a caller can hold a strictly
++    bounded working set.  ``None`` keeps the builder's own numbers.
+     ``teardown()`` always runs -- it releases non-memory resources (forward
+     hooks, the disk I/O worker thread, open file handles) that GC would not
+     reclaim promptly. ``dispose`` always metas parameter storage; ``TRIM``
+-    also runs ``cleanup_memory()``, while ``DEFER`` leaves the CUDA cache warm.
++    also runs ``cleanup_memory()``, while ``DEFER`` leaves the cache warm.
++
++    ``gc.collect()`` before ``cleanup_memory()`` is load-bearing, not tidiness.
++    ``teardown()`` returns buffers to their pools but the pools -- and therefore
++    the allocations themselves -- are only freed when the wrapper's reference
++    chain is collected.  Asking the allocator to return memory that is still
++    referenced returns nothing, and measured on the Gemma text encoder that left
++    ~0.85 GiB of device memory allocated after the model was supposedly gone.
+     """
+-    wrapped = builder.build(device=target_device, dtype=dtype)
++    build_kwargs: dict[str, int] = {}
++    if policy is not None:
++        build_kwargs = {"cpu_slots_count": policy.cpu_slots, "gpu_slots_count": policy.gpu_slots}
++    wrapped = builder.build(device=target_device, dtype=dtype, **build_kwargs)
+     try:
+         yield wrapped
+     finally:
+@@ -272,6 +295,7 @@ class DiffusionStage:
+         compilation_config: CompilationConfig | None = None,
+         alloc_trim_strategy: AllocatorTrimStrategy = AllocatorTrimStrategy.TRIM,
+         scale_factors: SpatioTemporalScaleFactors = VIDEO_SCALE_FACTORS,
++        streaming_policy: StreamingPolicy | None = None,
+     ) -> None:
+         """Construct a stage from a single pre-built transformer ``builder``.
+         Holds only that builder plus build-time configuration (dtype, device,
+@@ -291,6 +315,9 @@ class DiffusionStage:
+         self._quantization = quantization
+         self._compilation_config = compilation_config
+         self._alloc_trim_strategy = alloc_trim_strategy
++        # Buffer counts for the streamed transformer.  ``None`` keeps the
++        # builder's own numbers, i.e. upstream behaviour.
++        self._streaming_policy = streaming_policy
+         self.video_scale_factors = scale_factors
+         self._model_wrapper: ModelWrapper | None = None
+ 
+@@ -309,6 +336,7 @@ class DiffusionStage:
+         model_configurator: type[ModelConfigurator] = LTXModelConfigurator,
+         model_sd_ops: SDOps = LTXV_MODEL_COMFY_RENAMING_MAP,
+         scale_factors: SpatioTemporalScaleFactors = VIDEO_SCALE_FACTORS,
++        streaming_policy: StreamingPolicy | None = None,
+     ) -> "DiffusionStage":
+         """Build a stage from a checkpoint path and LoRA set.
+         Constructs a single transformer builder from ``checkpoint_path`` +
+@@ -349,6 +377,7 @@ class DiffusionStage:
+                 quantization=quantization,
+                 registry=registry or ModelRegistry(cache_models=True, cache_weights=False),
+                 offload_mode=offload_mode,
++                streaming_policy=streaming_policy,
+             )
+ 
+         return cls(
+@@ -359,6 +388,7 @@ class DiffusionStage:
+             compilation_config=compilation_config,
+             alloc_trim_strategy=alloc_trim_strategy,
+             scale_factors=scale_factors,
++            streaming_policy=streaming_policy,
+         )
+ 
+     @staticmethod
+@@ -371,6 +401,7 @@ class DiffusionStage:
+         quantization: QuantizationPolicy | None,
+         registry: Registry,
+         offload_mode: OffloadMode,
++        streaming_policy: StreamingPolicy | None = None,
+     ) -> StreamingModelBuilder:
+         """Construct the streaming transformer builder for an offloading stage.
+         Returns a :class:`StreamingModelBuilder` with the checkpoint path, LoRAs,
+@@ -395,7 +426,12 @@ class DiffusionStage:
+             fuse_rule=quantization.fuse_rule if quantization is not None else bf16_fuse_rule,
+             blocks_attr="transformer_blocks",
+             blocks_prefix="transformer_blocks",
+-            cpu_slots_count=DISK_CPU_SLOTS if offload_mode == OffloadMode.DISK else None,
++            cpu_slots_count=(
++                streaming_policy.cpu_slots
++                if streaming_policy is not None
++                else (DISK_CPU_SLOTS if offload_mode == OffloadMode.DISK else None)
++            ),
++            prefetch_depth=(streaming_policy.prefetch_depth if streaming_policy is not None else None),
+         )
+ 
+     @property
+@@ -511,7 +547,9 @@ class DiffusionStage:
+     def _streaming_transformer_ctx(self) -> Iterator[X0Model]:
+         builder = self._prepared_builder()
+         assert isinstance(builder, StreamingModelBuilder)
+-        with _streaming_model(builder, self._device, self._dtype, self._alloc_trim_strategy) as streaming_wrapper:
++        with _streaming_model(
++            builder, self._device, self._dtype, self._alloc_trim_strategy, policy=self._streaming_policy
++        ) as streaming_wrapper:
+             yield X0Model(streaming_wrapper).eval()
+ 
+     def _transformer_ctx(self, **kwargs: object) -> AbstractContextManager:
+@@ -675,6 +713,7 @@ class PromptEncoder:
+         alloc_trim_strategy: AllocatorTrimStrategy = AllocatorTrimStrategy.TRIM,
+         prompt_enhancer_gemma_root: str | None = None,
+         enhancer_text_encoder_builder: BuilderProtocol | None = None,
++        streaming_policy: StreamingPolicy | None = None,
+     ) -> None:
+         text_encoder_path = model_paths.text_encoder()
+         embeddings_paths = model_paths.embeddings_weight_paths
+@@ -683,6 +722,10 @@ class PromptEncoder:
+                 "PromptEncoder requires ModelPaths.embeddings_weight_paths "
+                 "(transformer checkpoint and, in split mode, the text-encoder file)."
+             )
++        # A caller-supplied bounded working set for the streamed text encoder.
++        # ``None`` reproduces the previous behaviour exactly (DISK_CPU_SLOTS plus
++        # the module-default read-ahead), so other callers are unaffected.
++        self._streaming_policy = streaming_policy
+         self._text_encoder_path = text_encoder_path
+         self._embeddings_paths = embeddings_paths
+         self._dtype = dtype
+@@ -731,7 +774,12 @@ class PromptEncoder:
+                 registry=registry,
+                 blocks_attr="model.model.language_model.layers",
+                 blocks_prefix="model.model.language_model.layers",
+-                cpu_slots_count=DISK_CPU_SLOTS if offload_mode == OffloadMode.DISK else None,
++                cpu_slots_count=(
++                    streaming_policy.cpu_slots
++                    if streaming_policy is not None
++                    else (DISK_CPU_SLOTS if offload_mode == OffloadMode.DISK else None)
++                ),
++                prefetch_depth=(streaming_policy.prefetch_depth if streaming_policy is not None else None),
+             )
+ 
+         # Always set: shared enhance aliases the encode builder (same object / residency).
+@@ -756,6 +804,26 @@ class PromptEncoder:
+             model_sd_ops=EMBEDDINGS_PROCESSOR_KEY_OPS,
+             registry=registry,
+         )
++        # The processor's two connectors are separate module lists, and together
++        # they are several gigabytes -- measured at ~5.9 GiB on LTX-2.3, which is
++        # enough on its own to push a 24 GiB machine into swap.  Assembling them
++        # into one streaming sequence is what makes the stage bounded; the plain
++        # builder above is kept for callers that are not offloading.
++        self._streaming_embeddings_processor_builder: StreamingModelBuilder | None = None
++        if offload_mode != OffloadMode.NONE:
++            self._streaming_embeddings_processor_builder = StreamingModelBuilder(
++                model_path=embeddings_paths,
++                model_class_configurator=EmbeddingsProcessorConfigurator.with_gemma_model_path(text_encoder_path),
++                model_sd_ops=EMBEDDINGS_PROCESSOR_KEY_OPS,
++                registry=registry,
++                block_groups=EMBEDDINGS_PROCESSOR_BLOCK_GROUPS,
++                cpu_slots_count=(
++                    streaming_policy.cpu_slots
++                    if streaming_policy is not None
++                    else DISK_CPU_SLOTS
++                ),
++                prefetch_depth=(streaming_policy.prefetch_depth if streaming_policy is not None else None),
++            )
+ 
+     def _build_text_encoder(self) -> torch.nn.Module:
+         """Build the Gemma text encoder (non-streaming path)."""
+@@ -768,10 +836,25 @@ class PromptEncoder:
+         """Build the embeddings processor on the target device."""
+         return self._embeddings_processor_builder.build(device=self._device, dtype=self._dtype).eval()
+ 
++    def _embeddings_processor_ctx(self) -> AbstractContextManager:
++        if self._streaming_embeddings_processor_builder is not None:
++            return _streaming_model(
++                self._streaming_embeddings_processor_builder,
++                self._device,
++                self._dtype,
++                self._alloc_trim_strategy,
++                policy=self._streaming_policy,
++            )
++        return gpu_model(self._build_embeddings_processor(), alloc_trim_strategy=self._alloc_trim_strategy)
++
+     def _text_encoder_ctx(self) -> AbstractContextManager:
+         if self._offload_mode != OffloadMode.NONE:
+             return _streaming_model(
+-                self._streaming_text_encoder_builder, self._device, self._dtype, self._alloc_trim_strategy
++                self._streaming_text_encoder_builder,
++                self._device,
++                self._dtype,
++                self._alloc_trim_strategy,
++                policy=self._streaming_policy,
+             )
+         return gpu_model(self._build_text_encoder(), alloc_trim_strategy=self._alloc_trim_strategy)
+ 
+@@ -817,9 +900,7 @@ class PromptEncoder:
+             raw_outputs = text_encoder.encode(prompts)
+         logger.info("Text encoder done, building embeddings processor from %s", self._embeddings_paths)
+ 
+-        with gpu_model(
+-            self._build_embeddings_processor(), alloc_trim_strategy=self._alloc_trim_strategy
+-        ) as embeddings_processor:
++        with self._embeddings_processor_ctx() as embeddings_processor:
+             result = [embeddings_processor.process_hidden_states(hs, mask) for hs, mask in raw_outputs]
+         logger.info("Prompt encoding complete")
+         return result

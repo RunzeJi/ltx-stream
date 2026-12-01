@@ -1,0 +1,58 @@
+diff --git a/packages/ltx-core/src/ltx_core/block_streaming/builder.py b/packages/ltx-core/src/ltx_core/block_streaming/builder.py
+index cb74a27..e240853 100644
+--- a/packages/ltx-core/src/ltx_core/block_streaming/builder.py
++++ b/packages/ltx-core/src/ltx_core/block_streaming/builder.py
+@@ -79,6 +79,15 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+             ``None`` = RAM streaming (all blocks pinned); a small value (e.g.
+             ``DISK_CPU_SLOTS``) selects disk streaming. Lets a builder fully
+             encode its offload behaviour so callers need not re-specify it.
++        prefetch_depth: How many blocks the disk source may read ahead of the
++            one being consumed. ``None`` keeps the module default
++            (``_PREFETCH_DEPTH``), so existing callers are unaffected. The disk
++            source's CPU pool is sized ``cpu_slots_count + prefetch_depth``, so
++            this term directly adds pinned memory: depth 0 keeps the pool at
++            exactly the configured slot count, which is what a strictly bounded
++            working set requires. Read-ahead is a throughput optimisation and is
++            therefore opt-in rather than a default a memory-constrained caller
++            has to discover.
+     """
+ 
+     def __init__(  # noqa: PLR0913
+@@ -94,6 +103,7 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         blocks_attr: str = "",
+         blocks_prefix: str = "",
+         cpu_slots_count: int | None = None,
++        prefetch_depth: int | None = None,
+     ) -> None:
+         # Read-only: typed with the covariant ModelType, so it must not be a mutable attribute.
+         self._model_class_configurator: Final = model_class_configurator
+@@ -107,6 +117,7 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+         self._blocks_attr = blocks_attr
+         self._blocks_prefix = blocks_prefix
+         self._cpu_slots_count = cpu_slots_count
++        self._prefetch_depth = prefetch_depth
+ 
+     @property
+     def model_class_configurator(self) -> type[ModelConfigurator[ModelType]]:
+@@ -156,6 +167,10 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+     def cpu_slots_count(self) -> int | None:
+         return self._cpu_slots_count
+ 
++    @property
++    def prefetch_depth(self) -> int | None:
++        return self._prefetch_depth
++
+     @property
+     def keeps_gpu_resident_weights(self) -> bool:
+         # Block weights live in fixed GPU/CPU slots that are reused across builds.
+@@ -256,8 +271,9 @@ class StreamingModelBuilder(Generic[ModelType], ModelBuilderProtocol[ModelType])
+             non_block_loras = lora_sd_and_strengths
+         else:
+             reader = DiskTensorReader(checkpoint_paths)
++            prefetch_depth = self._prefetch_depth if self._prefetch_depth is not None else _PREFETCH_DEPTH
+             source, lora_sources = self._build_disk_source(
+-                blocks, dtype, cpu_slots_count, reader, block_key_map, prefetch_depth=_PREFETCH_DEPTH
++                blocks, dtype, cpu_slots_count, reader, block_key_map, prefetch_depth=prefetch_depth
+             )
+             non_block_loras = [src.as_state_dict_with_strength() for src in lora_sources]
+ 
